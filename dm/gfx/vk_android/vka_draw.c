@@ -485,6 +485,7 @@ void vka_rp_end(void) {
     vka_barrier_stages(g_cb, src, acc, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     // PEANUTS end
     vka_xp_ts(g_cb, 1);
+    vka_lead_mark();     // DM_VK_SYNC_LEAD: when the GPU ended this pass
     bcrt_flush();        // block-compressed targets drawn through shadows: their blocks back (bcrt_attach)
     // PEANUTS begin: queue BC alias sync for colour targets using the pass's exact dirty write box (or full if cleared/unbounded)
     for (int i = 0; i < R.nci; i++) {

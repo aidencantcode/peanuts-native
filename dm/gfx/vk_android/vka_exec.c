@@ -5,6 +5,7 @@
 // until the shader side lands. Every transfer op is followed by a full memory barrier: correct, not fast
 #if defined(__ANDROID__)
 #include "vka.h"
+#include "vka_lead.h"
 #include "../nvn/nvn_mtl.h"
 #include "../nvn/nvn_progsnap.h"   // BindProgram records' program copies
 #include "../nvn/nvn_timestamp.h"
@@ -584,6 +585,67 @@ static void sh_save(unsigned slot) {   // the slot's last use is done: its segme
     for (int i = 0; i < nq && i < SEGQ; i++) { uint64_t t = 0; if (g_sq_get(V.dev, g_sqp, (uint32_t)(slot * SEGQ + (unsigned)i), 1, 8, &t, 8, VK_QUERY_RESULT_64_BIT)) t = 0; g_sh[slot][j][i] = t; }
     atomic_store(&g_sh_use[slot][j], use); g_slot_nq[slot] = 0;
 }
+// DM_VK_SYNC_LEAD (a profile's option): the game's wait for its frame's fence ends a little before the GPU does. A game that hands over frame N+1 only once
+// frame N is done on the GPU (Tears of the Kingdom: SyncWait, then its submission 1.5 ms later) leaves the GPU idle while the first passes of N+1 are recorded: at Lookout
+// Landing 14.6 ms of GPU work took 18.5 ms a frame. Every pass end of a submission writes a timestamp; the marks of finished submissions say how many of the last passes
+// take the lead together, and the wait returns once the mark that many passes before the end is there. The submission is whole by then (its commands are the replay's),
+// the one before it is done, and the host's own waits (image and memory reuse) still wait for the real fence. What the game can see early: counters and reports of that
+// frame, one frame old; and memory it fills again while the last passes still read it, which is why only a profile turns it on
+enum { LDQ = 512 };
+static VkQueryPool g_ldp;
+static struct { _Atomic uint64_t fence; _Atomic int n; uint64_t floor; int rec, seen; } g_ld[NSLOT];   // n: its marks, the last one at its end; floor: the last mark of the slot's use before (a mark not above it is that use's)
+static _Atomic int g_ld_tail = -1; static _Atomic uint64_t g_ld_early, g_ld_full, g_ld_lead_us;
+static int lead_ms(void) { return vka_lead_ms(VKA_ENV("DM_VK_SYNC_LEAD", 0)); }
+static void lead_done(unsigned k) {   // the slot's work is done (replay thread): the number of passes that end in the lead
+    int n = atomic_load(&g_ld[k].n); if (!g_ldp || g_ld[k].seen || n < 2) return;
+    static uint64_t t[LDQ]; g_ld[k].seen = 1;
+    if (qf.get(V.dev, g_ldp, k * LDQ, (uint32_t)n, (size_t)n * 8, t, 8, VK_QUERY_RESULT_64_BIT)) return;
+    g_ld[k].floor = t[n - 1];
+    int m = vka_lead_first(t, n, g_ts_ns, lead_ms() * 1e6);
+    atomic_store(&g_ld_tail, n - 1 - m); atomic_store(&g_ld_lead_us, (uint64_t)((double)(t[n - 1] - t[m]) * g_ts_ns / 1e3));
+}
+static void lead_begin(unsigned k) {   // the submission's first command buffer, outside a pass
+    g_ld[k].rec = 0; atomic_store(&g_ld[k].fence, 0);
+    if (!lead_ms()) return;
+    if (!g_ldp) {
+        VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = NSLOT * LDQ};
+        if (qf.create(V.dev, &ci, NULL, &g_ldp)) { g_ldp = VK_NULL_HANDLE; return; }
+    }
+    lead_done(k); atomic_store(&g_ld[k].n, 0); g_ld[k].seen = 0;
+    qf.reset(g_cb, g_ldp, k * LDQ, LDQ); g_ld[k].rec = 1;
+}
+static void lead_write(const void *a) { struct { VkCommandBuffer cb; uint32_t q; } w; memcpy(&w, a, sizeof w); qf.write(w.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ldp, w.q); }
+void vka_lead_mark(void) {   // a pass has ended (vka_rp_end; replay thread)
+    unsigned k = (g_slot_i - 1) % NSLOT; int n = atomic_load_explicit(&g_ld[k].n, memory_order_relaxed);
+    if (!g_ld[k].rec || n >= LDQ - 1) return;
+    struct { VkCommandBuffer cb; uint32_t q; } w = {g_cb, k * LDQ + (uint32_t)n};
+    if (!vka_enc_call(lead_write, &w, sizeof w)) lead_write(&w);
+    atomic_store_explicit(&g_ld[k].n, n + 1, memory_order_relaxed);
+}
+static void lead_end(unsigned k) {   // the submission's end, before vkEndCommandBuffer (no encoder)
+    if (!g_ld[k].rec) return;
+    int n = atomic_load(&g_ld[k].n); qf.write(g_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ldp, k * LDQ + (uint32_t)n); atomic_store(&g_ld[k].n, n + 1);
+}
+static int lead_reached(uint64_t fence) {   // the marks of the fence's submission are within the lead of its end
+    int tail = atomic_load(&g_ld_tail); if (tail <= 0) return 0;
+    for (unsigned k = 0; k < NSLOT; k++) {
+        if (atomic_load(&g_ld[k].fence) != fence) continue;
+        int q = vka_lead_mark_of(atomic_load(&g_ld[k].n), tail); uint64_t t; if (q < 0) return 0;
+        return !qf.get(V.dev, g_ldp, k * LDQ + (uint32_t)q, 1, 8, &t, 8, VK_QUERY_RESULT_64_BIT) && t > g_ld[k].floor;
+    }
+    return 0;
+}
+static int lead_wait(uint64_t fence, uint64_t timeout_ns) {   // vka_wait_done, or earlier by the lead
+    uint64_t t0 = now_ns();
+    if (!lead_ms() || !g_ldp) return vka_wait_done(fence, timeout_ns);
+    for (;;) {
+        if (vka_done() < fence && lead_reached(fence)) { atomic_fetch_add(&g_ld_early, 1); return 1; }
+        uint64_t el = now_ns() - t0; if (el >= timeout_ns) return vka_wait_done(fence, 0);
+        uint64_t left = timeout_ns - el;
+        if (vka_wait_done(fence, left < 250000 ? left : 250000)) { atomic_fetch_add(&g_ld_full, 1); return 1; }
+    }
+}
+void vka_lead_stats(uint64_t *early, uint64_t *full, int *tail, double *ms) { *early = g_ld_early; *full = g_ld_full; *tail = g_ld_tail; *ms = g_ld_lead_us / 1e3; }
 static int g_sub_cont;
 void vka_rp_sub_cont(int on) { g_sub_cont = on != 0; }
 void vka_rp_sub_begin(uint64_t reserved) {   // PEANUTS: known before texture prepare, not only when replaying the first handle
@@ -618,7 +680,7 @@ void vka_rp_sub_begin(uint64_t reserved) {   // PEANUTS: known before texture pr
     g_t_slot += now_ns() - ts0;
     sh_save(k);   // the slot's segment timestamps, kept for reports whose effects run later (carried to a signal), before this use resets them
     uint64_t done = vka_done();
-    for (unsigned i = 0; i < NSLOT; i++) if (g_slot_ts[i] && g_slot[i].fence <= done) gpu_slot_done(i);
+    for (unsigned i = 0; i < NSLOT; i++) if (g_slot_ts[i] && g_slot[i].fence <= done) { gpu_slot_done(i); lead_done(i); }
     g_cb = g_slot[k].cb;
     vk.vkResetCommandBuffer(g_cb, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -626,6 +688,7 @@ void vka_rp_sub_begin(uint64_t reserved) {   // PEANUTS: known before texture pr
     vka_gbar_cb(g_cb);   // the game's barriers between dispatches (vka_gbar.c) follow this command buffer
     if (ts_init()) {
         qf.reset(g_cb, g_qp, k * QPS, QPS); qf.write(g_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_qp, k * QPS);
+        lead_begin(k);
         g_slot_frame[k] = g_frame; g_slot_ts[k] = 1; g_slot_parts[k] = 1; g_part_seen = 0; gpu_tag_begin(g_frame);
         g_sq_n = 0; g_sq_base = (int)k * SEGQ; g_slot_nq[k] = 0; atomic_fetch_add(&g_slot_use[k], 1);
         if (seg_ts() && !g_sqp) {
@@ -804,6 +867,7 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     g_t_cm_enc += now_ns() - tc0;
     unsigned k = (g_slot_i - 1) % NSLOT;
     if (g_slot_ts[k]) qf.write(g_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_qp, k * QPS + 2 * (g_slot_parts[k] - 1) + 1);
+    lead_end(k);
     vka_gp_commit(g_cb, fence);
     VkResult r = vk.vkEndCommandBuffer(g_cb);
     g_rec_ns += now_ns() - g_sub_t0;
@@ -820,6 +884,7 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     g_t_cm_sub += now_ns() - tc1;
     g_hrec[fence % NHREC].sub_ns = now_ns();
     g_slot[(g_slot_i - 1) % NSLOT].fence = fence;
+    if (!r && signal && g_ld[(g_slot_i - 1) % NSLOT].rec) atomic_store(&g_ld[(g_slot_i - 1) % NSLOT].fence, fence);
     if (vka_nan_on() || vka_texstats_on()) vka_nan_commit(fence);
     vka_scratch_retire(fence);
     vka_memu_retire(fence);   // (mesh draws through compute: the submission's arena)
@@ -848,12 +913,12 @@ uint64_t mtl_last_fence(void) { return vka_fence_last(); }
 static int synclog(void) { static int last; int v = VKA_ENV("DM_VK_SYNCLOG", 0); if (v != last) { last = v; atomic_store(&g_synclog, v); } return atomic_load(&g_synclog) > 0; }
 int mtl_wait(uint64_t fence, uint64_t timeout_ns) {
     if (timeout_ns && vka_done() < fence && synclog()) {
-        double t0 = ms_now(); int r = vka_wait_done(fence, timeout_ns);
+        double t0 = ms_now(); int r = lead_wait(fence, timeout_ns);
         if (atomic_fetch_sub(&g_synclog, 1) > 0) VLOG("sync wait: frame %llu fence %llu (last reserved %llu, queued %llu, done %s): %.2f-%.2f ms, %.2f ms", (unsigned long long)g_frame, (unsigned long long)fence,
                                                 (unsigned long long)vka_fence_last(), (unsigned long long)vka_fence_queued(), r ? "yes" : "timeout", t0, ms_now(), ms_now() - t0);
         return r;
     }
-    return vka_wait_done(fence, timeout_ns);
+    return timeout_ns ? lead_wait(fence, timeout_ns) : vka_wait_done(fence, 0);   // DM_VK_SYNC_LEAD
 }
 int mtl_wait_acq(uint64_t fence, uint64_t timeout_ns) { return vka_wait_done(fence, timeout_ns); }
 void mtl_finish(void) { vka_wait_done(vka_fence_last(), UINT64_MAX); }

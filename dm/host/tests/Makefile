@@ -93,6 +93,7 @@ run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture 
 # PEANUTS(upstream-candidate): the NVN1 first-sample storage test joins the run
 	$(B)/t_android_texcontent
 	$(B)/t_android_texfollow
+	$(B)/t_android_lead
 	$(B)/t_android_mapbudget
 	$(B)/t_android_psogate
 # PEANUTS: the preparing step guard (vka_psoguard.h)
@@ -557,6 +558,10 @@ $(B)/t_android_texcontent: t_android_texcontent.c $(VKA)/vka_texcontent.h | $(B)
 $(B)/t_android_texfollow: t_android_texfollow.c $(VKA)/vka_texfollow.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_texfollow.c
 run: $(B)/t_android_texfollow
+# The early end of the game's fence wait: the passes that fit the lead, the mark waited on (vka_lead.h; vka_exec.c DM_VK_SYNC_LEAD)
+$(B)/t_android_lead: t_android_lead.c $(VKA)/vka_lead.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_lead.c
+run: $(B)/t_android_lead
 # The memory maps budget: the dirty tracker's block size by share of vm.max_map_count, compaction's picks, the lines of /proc/self/maps (vka_mapbudget.h; vka_mem.c maps_tick)
 $(B)/t_android_mapbudget: t_android_mapbudget.c $(VKA)/vka_mapbudget.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_mapbudget.c
